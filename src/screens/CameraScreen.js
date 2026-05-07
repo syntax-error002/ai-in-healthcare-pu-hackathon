@@ -10,6 +10,7 @@ export default function CameraScreen({ navigation }) {
     const [cameraRef, setCameraRef] = useState(null);
     const [scannerActive, setScannerActive] = useState(true);
     const [liveDiagnosis, setLiveDiagnosis] = useState(null);
+    const [lastImageUri, setLastImageUri] = useState(null);
     const [isAnalyzing, setIsAnalyzing] = useState(false);
 
     // Animation Values
@@ -61,6 +62,7 @@ export default function CameraScreen({ navigation }) {
                 quality: 0.4, // Low quality for speed
                 skipProcessing: true, // Faster
             });
+            setLastImageUri(photo.uri);
 
             const result = await diagnoseImage(photo.uri);
 
@@ -101,7 +103,7 @@ export default function CameraScreen({ navigation }) {
             // We'll just navigation.navigate with the data we have.
             Alert.alert("Analysis Locked", "View detailed report?", [
                 { text: "Cancel", onPress: () => setScannerActive(true) },
-                { text: "View Report", onPress: () => navigation.navigate('Result', { result: liveDiagnosis, imageUri: null }) }
+                { text: "View Report", onPress: () => navigation.navigate('Result', { result: liveDiagnosis, imageUri: lastImageUri }) }
                 // Note: ResultScreen needs imageUri. Ideally we pass the base64 segmented one as fallback.
             ]);
         }
@@ -173,7 +175,7 @@ export default function CameraScreen({ navigation }) {
                             <Animated.View style={[styles.resultBox, { opacity: fadeAnim, borderColor: hudColor }]}>
                                 <Text style={[styles.resultTitle, { color: hudColor }]}>DEFICIENCY DETECTED</Text>
                                 <Text style={styles.resultDesc}>{liveDiagnosis.description}</Text>
-                                <TouchableOpacity style={[styles.detailBtn, { backgroundColor: hudColor }]} onPress={() => navigation.navigate('Result', { result: liveDiagnosis, imageUri: `data:image/jpeg;base64,${liveDiagnosis.segmented_image}` })}>
+                                <TouchableOpacity style={[styles.detailBtn, { backgroundColor: hudColor }]} onPress={() => navigation.navigate('Result', { result: liveDiagnosis, imageUri: lastImageUri })}>
                                     <Text style={styles.detailBtnText}>VIEW REPORT</Text>
                                 </TouchableOpacity>
                             </Animated.View>

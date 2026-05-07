@@ -6,11 +6,11 @@ import { StatusBar } from 'expo-status-bar';
 const { width } = Dimensions.get('window');
 
 export default function ResultScreen({ route, navigation }) {
-    const { result, imageUri } = route.params;
+    const { result, imageUri } = route.params || {};
     const [showSegmented, setShowSegmented] = useState(false);
 
-    const segmentedUri = `data:image/jpeg;base64,${result.segmented_image}`;
-    const displayImage = showSegmented && result.segmented_image ? segmentedUri : imageUri;
+    const segmentedUri = result?.segmented_image ? `data:image/jpeg;base64,${result.segmented_image}` : null;
+    const displayImage = showSegmented && result?.segmented_image ? segmentedUri : imageUri;
 
     const getAdvice = (diagnosis) => {
         const advice = {
@@ -38,7 +38,13 @@ export default function ResultScreen({ route, navigation }) {
 
                 {/* Image Viewer */}
                 <View style={styles.imageContainer}>
-                    <Image source={{ uri: displayImage }} style={styles.resultImage} />
+                    {displayImage ? (
+                        <Image source={{ uri: displayImage }} style={styles.resultImage} />
+                    ) : (
+                        <View style={[styles.resultImage, styles.imagePlaceholder]}>
+                            <Text style={styles.placeholderText}>IMAGE UNAVAILABLE</Text>
+                        </View>
+                    )}
                     <View style={styles.overlayFrame}>
                         <View style={[styles.corner, styles.tl]} />
                         <View style={[styles.corner, styles.tr]} />
@@ -77,7 +83,7 @@ export default function ResultScreen({ route, navigation }) {
                 {/* Data Viz */}
                 <View style={styles.card}>
                     <Text style={styles.sectionTitle}>SPECTRAL ANALYSIS</Text>
-                    {Object.entries(result.analysis).map(([color, pct]) => (
+                    {Object.entries(result.analysis || {}).map(([color, pct]) => (
                         <View key={color} style={styles.statRow}>
                             <Text style={styles.statLabel}>{color.toUpperCase()}</Text>
                             <View style={styles.statBarContainer}>
@@ -155,6 +161,17 @@ const styles = StyleSheet.create({
         borderRadius: 10,
         borderWidth: 1,
         borderColor: 'rgba(255,255,255,0.1)',
+    },
+    imagePlaceholder: {
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: 'rgba(0,0,0,0.45)',
+    },
+    placeholderText: {
+        color: '#777',
+        fontSize: 12,
+        fontWeight: 'bold',
+        letterSpacing: 1,
     },
     overlayFrame: {
         ...StyleSheet.absoluteFillObject,

@@ -1,207 +1,228 @@
+import base64
+import logging
+from collections import Counter
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
+from skimage.feature import graycomatrix, graycoprops
 from sklearn.cluster import KMeans
-from collections import Counter
-import base64
-from skimage.feature import graycomatrix, graycoprops # Scientific texture analysis
 
-def read_image(image_bytes):
+logger = logging.getLogger("cropdoctor.processor")
+
+IMAGE_SIZE = 512
+MIN_LEAF_PIXELS = 1_000
+MAX_CLUSTER_PIXELS = 35_000
+RANDOM_STATE = 42
+
+
+class ImageProcessingError(Exception):
+    """Raised when an uploaded image cannot be diagnosed safely."""
+
+
+@dataclass(frozen=True)
+class TextureMetrics:
+    contrast: float
+    homogeneity: float
+
+
+def read_image(image_bytes: bytes) -> np.ndarray:
     nparr = np.frombuffer(image_bytes, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    # Resize for consistent processing
-    img = cv2.resize(img, (512, 512)) 
-    return img
+    image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if image is None:
+        raise ImageProcessingError("Uploaded file could not be decoded as an image")
 
-def isolate_leaf(image):
-    """
-    Stage 1: Adaptive ROI Extraction using HSV Thresholding.
-    Returns: Masked Image, Leaf Mask, Leaf Contour
-    """
+    return cv2.resize(image, (IMAGE_SIZE, IMAGE_SIZE), interpolation=cv2.INTER_AREA)
+
+
+def _clean_mask(mask: np.ndarray) -> np.ndarray:
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    return mask.astype("uint8")
+
+
+def _fallback_hsv_mask(image: np.ndarray) -> np.ndarray:
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    
-    # Broad green/yellow/brown range for plant matter
-    # Hue: 0-180 (OpenCV), S: 0-255, V: 0-255
-    # Brown/Red wraps around 0/180. Yellow is ~30, Green ~60.
-    
-    # Lower bound (Red/Brown Start)
-    lower_green = np.array([10, 40, 40]) 
-    upper_green = np.array([90, 255, 255])
-    
-    # We might miss some intense brown/purple. 
-    # Let's use a "Salient Object Detection" heuristic: Otsu's threshold on Saturation channel?
-    # Leaf is usually colorful, background (soil/floor) often less saturated or very dark.
-    
-    # Better approach for controlled hackathon environment:
-    # 1. GrabCut initialization with center rectangle
+
+    plant_mask = cv2.inRange(hsv, np.array([5, 35, 35]), np.array([95, 255, 255]))
+    purple_mask = cv2.inRange(hsv, np.array([120, 30, 25]), np.array([175, 255, 220]))
+    mask = cv2.bitwise_or(plant_mask, purple_mask)
+
+    return _clean_mask(mask // 255)
+
+
+def isolate_leaf(image: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mask = np.zeros(image.shape[:2], np.uint8)
-    bgdModel = np.zeros((1,65), np.float64)
-    fgdModel = np.zeros((1,65), np.float64)
-    rect = (50, 50, 412, 412) # Center focus
-    cv2.grabCut(image, mask, rect, bgdModel, fgdModel, 3, cv2.GC_INIT_WITH_RECT)
-    
-    mask2 = np.where((mask==2)|(mask==0), 0, 1).astype('uint8')
-    leaf_only = image * mask2[:,:,np.newaxis]
-    
-    return leaf_only, mask2
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    rect = (40, 40, IMAGE_SIZE - 80, IMAGE_SIZE - 80)
 
-def analyze_texture(gray_image, mask):
-    """
-    Stage 2: GLCM Texture Analysis.
-    Detects spotting/necrosis patterns.
-    """
-    # GLCM works on integer values. 
-    # Mask out background (0) to avoid texture edge noise
-    
-    # We only compute GLCM on the bounding box of the leaf to save time
+    try:
+        cv2.grabCut(image, mask, rect, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_RECT)
+        leaf_mask = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 1, 0)
+        leaf_mask = _clean_mask(leaf_mask)
+    except cv2.error as exc:
+        logger.info("GrabCut failed, falling back to HSV mask: %s", exc)
+        leaf_mask = _fallback_hsv_mask(image)
+
+    if int(np.sum(leaf_mask)) < MIN_LEAF_PIXELS:
+        leaf_mask = _fallback_hsv_mask(image)
+
+    leaf_only = image * leaf_mask[:, :, np.newaxis]
+    return leaf_only, leaf_mask
+
+
+def analyze_texture(gray_image: np.ndarray, mask: np.ndarray) -> TextureMetrics:
     coords = cv2.findNonZero(mask)
-    if coords is None: return 0, 0
+    if coords is None:
+        return TextureMetrics(contrast=0.0, homogeneity=0.0)
+
     x, y, w, h = cv2.boundingRect(coords)
-    roi = gray_image[y:y+h, x:x+w]
-    
-    # Compute GLCM
-    glcm = graycomatrix(roi, distances=[1], angles=[0], levels=256, symmetric=True, normed=True)
-    contrast = graycoprops(glcm, 'contrast')[0, 0]
-    homogeneity = graycoprops(glcm, 'homogeneity')[0, 0]
-    
-    # High Contrast + Low Homogeneity = Disease Spots
-    return contrast, homogeneity
+    roi = gray_image[y : y + h, x : x + w]
 
-def analyze_lab_colors(image, mask):
-    """
-    Stage 3: CIELAB Color Segmentation.
-    Using Perceptual Color Space (L*a*b*) for accurate deficiency mapping.
-    """
-    # Convert to LAB
+    if roi.size == 0:
+        return TextureMetrics(contrast=0.0, homogeneity=0.0)
+
+    small_roi = cv2.resize(roi, (128, 128), interpolation=cv2.INTER_AREA)
+    glcm = graycomatrix(
+        small_roi,
+        distances=[1],
+        angles=[0],
+        levels=256,
+        symmetric=True,
+        normed=True,
+    )
+
+    return TextureMetrics(
+        contrast=float(graycoprops(glcm, "contrast")[0, 0]),
+        homogeneity=float(graycoprops(glcm, "homogeneity")[0, 0]),
+    )
+
+
+def _sample_pixels(pixels: np.ndarray) -> np.ndarray:
+    if len(pixels) <= MAX_CLUSTER_PIXELS:
+        return pixels
+
+    rng = np.random.default_rng(RANDOM_STATE)
+    sample_indexes = rng.choice(len(pixels), MAX_CLUSTER_PIXELS, replace=False)
+    return pixels[sample_indexes]
+
+
+def analyze_lab_colors(image: np.ndarray, mask: np.ndarray) -> tuple[dict[str, float], np.ndarray]:
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-    
-    # Extract only leaf pixels
     masked_data = lab[mask == 1].reshape(-1, 3)
-    
-    if len(masked_data) == 0:
-        return {}, np.zeros_like(image)
 
-    # K-Means on LAB data
-    kmeans = KMeans(n_clusters=4, random_state=42, n_init=10)
-    labels = kmeans.fit_predict(masked_data)
+    analysis = {"Green": 0.0, "Yellow": 0.0, "Purple": 0.0, "Brown": 0.0}
+    if len(masked_data) == 0:
+        return analysis, np.zeros_like(image)
+
+    sample = _sample_pixels(masked_data)
+    unique_count = len(np.unique(sample, axis=0))
+    cluster_count = max(1, min(4, unique_count))
+
+    kmeans = KMeans(n_clusters=cluster_count, random_state=RANDOM_STATE, n_init=10)
+    kmeans.fit(sample)
+    labels = kmeans.predict(masked_data)
     centers = kmeans.cluster_centers_
     counts = Counter(labels)
-    total_pixels = sum(counts.values())
-    
-    # Reconstruct Segmented Image (for Visual Debug)
-    # Initialize blank (black)
-    seg_img = np.zeros_like(lab)
-    
-    # We need to map labels back to 2D image coordinates
-    # This is tricky without full mask indices. 
-    # Proper way:
-    seg_flat = np.zeros((mask.shape[0] * mask.shape[1], 3), dtype=np.uint8)
-    
-    # Create a full labels array, -1 for background
+    total_pixels = max(1, sum(counts.values()))
+
+    segmented_lab = np.zeros_like(lab)
     full_labels = np.full(mask.shape, -1, dtype=int)
     full_labels[mask == 1] = labels
-    
-    # Color mapping for segmentation visualization (converted back to BGR)
-    # We color the pixels based on their cluster center
+
     for label_idx, center in enumerate(centers):
-        # Find pixels with this label
-        mask_label = (full_labels == label_idx)
-        seg_img[mask_label] = center
-        
-    seg_img_bgr = cv2.cvtColor(seg_img, cv2.COLOR_LAB2BGR)
+        segmented_lab[full_labels == label_idx] = np.clip(center, 0, 255)
 
-    # Classify Centers based on LAB biology rules
-    # L=Lightness, a=Green-Red, b=Blue-Yellow
-    analysis = { "Green": 0, "Yellow": 0, "Purple": 0, "Brown": 0 }
-    
-    for i, center in enumerate(centers):
-        L, a, b_val = center
-        pct = (counts[i] / total_pixels) * 100
-        
-        # Heuristics in LAB space (OpenCV range: L [0,255], a [0,255], b [0,255])
-        # Neutral gray is a=128, b=128
-        
-        # "a" < 128 is Green, "a" > 128 is Red/Magenta
-        # "b" > 128 is Yellow, "b" < 128 is Blue
-        
-        if L < 60: # Very dark -> Necrotic / Brown
-             analysis["Brown"] += pct
-        elif b_val > 145: # High Yellow
-             analysis["Yellow"] += pct
-        elif a > 140: # Reddish/Purple tint
-             analysis["Purple"] += pct
-        elif a < 120: # Greenish
-             analysis["Green"] += pct
+    segmented_bgr = cv2.cvtColor(segmented_lab, cv2.COLOR_LAB2BGR)
+
+    for label_idx, center in enumerate(centers):
+        lightness, green_red, blue_yellow = center
+        pct = (counts[label_idx] / total_pixels) * 100
+
+        if lightness < 65:
+            analysis["Brown"] += pct
+        elif blue_yellow > 150:
+            analysis["Yellow"] += pct
+        elif green_red > 140:
+            analysis["Purple"] += pct
+        elif green_red < 122:
+            analysis["Green"] += pct
         else:
-             # Ambiguous, assign to nearest dominant
-             analysis["Brown"] += pct 
-             
-    return analysis, seg_img_bgr
+            analysis["Brown"] += pct
 
-def image_to_base64(image):
-    _, buffer = cv2.imencode('.jpg', image)
-    return base64.b64encode(buffer).decode('utf-8')
+    return {key: round(value, 1) for key, value in analysis.items()}, segmented_bgr
 
-def diagnose_leaf(image_bytes):
-    try:
-        # 1. Read & Preprocess
-        original = read_image(image_bytes)
-        
-        # 2. Stage 1: Isolation
-        leaf_img, mask = isolate_leaf(original)
-        
-        # Check if we found a leaf (non-zero mask)
-        if np.sum(mask) < 1000:
-            return {"diagnosis": "No Leaf Detected", "confidence": 0, "analysis": {}, "description": "Please center the leaf."}
-            
-        # 3. Stage 2: Texture (GLCM)
-        gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
-        contrast, homogeneity = analyze_texture(gray, mask)
-        
-        # 4. Stage 3: Color (LAB)
-        color_analysis, seg_img = analyze_lab_colors(original, mask)
-        
-        # 5. Scientific Scoring Support System
-        diagnosis = "Healthy"
-        confidence = 85.0
-        description = "Phytopathology indicators are nominal."
-        
-        # Complex Logic Tree
-        if color_analysis["Purple"] > 5.0:
-            diagnosis = "Phosphorus Deficiency"
-            description = f"Anthocyanin accumulation detected (Area: {color_analysis['Purple']:.1f}%). Validated by LAB-space analysis."
-            confidence = 90 + (color_analysis['Purple'] / 2)
-            
-        elif color_analysis["Yellow"] > 15.0:
-            diagnosis = "Nitrogen Deficiency"
-            description = f"Chlorotic tissue detected (Area: {color_analysis['Yellow']:.1f}%). Homogeneity score ({homogeneity:.2f}) indicates systemic yellowing."
-            confidence = 92.0
-            
-            # Sub-check: Is it Iron? (Interveinal chlorosis) -> GLCM Texture would be high contrast (veins vs leaf)
-            if contrast > 500: # Heuristic for veins
-                description += " Potential Iron Chlorosis (Interveinal pattern detected)."
-        
-        elif color_analysis["Brown"] > 10.0:
-            diagnosis = "Potassium Deficiency"
-            description = f"Necrotic tissue detected (Area: {color_analysis['Brown']:.1f}%). Texture Entopy indicates cell death."
-            confidence = 88.0
-            
-        else:
-            confidence = color_analysis["Green"] + (homogeneity * 100) # Boost healthy if smooth texture
-            if confidence > 100: confidence = 99.9
 
+def image_to_base64(image: np.ndarray) -> str:
+    ok, buffer = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    if not ok:
+        raise ImageProcessingError("Could not encode diagnostic image")
+
+    return base64.b64encode(buffer).decode("utf-8")
+
+
+def diagnose_leaf(image_bytes: bytes) -> dict:
+    original = read_image(image_bytes)
+    _, mask = isolate_leaf(original)
+
+    leaf_pixels = int(np.sum(mask))
+    if leaf_pixels < MIN_LEAF_PIXELS:
         return {
-            "diagnosis": diagnosis,
-            "confidence": round(confidence, 1),
-            "description": description,
-            "analysis": color_analysis,
-            "segmented_image": image_to_base64(seg_img),
+            "diagnosis": "No Leaf Detected",
+            "confidence": 0.0,
+            "analysis": {"Green": 0.0, "Yellow": 0.0, "Purple": 0.0, "Brown": 0.0},
+            "description": "Please center a leaf in the camera frame and try again.",
+            "segmented_image": "",
             "metrics": {
-                "texture_contrast": round(contrast, 2),
-                "texture_homogeneity": round(homogeneity, 4),
-                "leaf_area_coverage": f"{round((np.sum(mask)/(512*512))*100, 1)}%"
-            }
+                "texture_contrast": 0.0,
+                "texture_homogeneity": 0.0,
+                "leaf_area_coverage": "0.0%",
+            },
         }
-        
-    except Exception as e:
-        print(f"Error: {e}")
-        return {"error": str(e)}
+
+    gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+    texture = analyze_texture(gray, mask)
+    color_analysis, segmented_image = analyze_lab_colors(original, mask)
+
+    diagnosis = "Healthy"
+    confidence = min(99.0, 70.0 + color_analysis["Green"] * 0.25 + texture.homogeneity * 15)
+    description = "Phytopathology indicators are nominal."
+
+    if color_analysis["Purple"] > 5.0:
+        diagnosis = "Phosphorus Deficiency"
+        confidence = min(99.0, 86.0 + color_analysis["Purple"] * 0.4)
+        description = (
+            f"Anthocyanin-like purple tissue detected over "
+            f"{color_analysis['Purple']:.1f}% of the leaf area."
+        )
+    elif color_analysis["Yellow"] > 15.0:
+        diagnosis = "Nitrogen Deficiency"
+        confidence = min(98.0, 84.0 + color_analysis["Yellow"] * 0.25)
+        description = (
+            f"Chlorotic yellow tissue detected over "
+            f"{color_analysis['Yellow']:.1f}% of the leaf area."
+        )
+        if texture.contrast > 500:
+            description += " Interveinal texture contrast suggests possible iron chlorosis."
+    elif color_analysis["Brown"] > 10.0:
+        diagnosis = "Potassium Deficiency"
+        confidence = min(98.0, 82.0 + color_analysis["Brown"] * 0.25)
+        description = (
+            f"Necrotic brown tissue detected over "
+            f"{color_analysis['Brown']:.1f}% of the leaf area."
+        )
+
+    return {
+        "diagnosis": diagnosis,
+        "confidence": round(confidence, 1),
+        "description": description,
+        "analysis": color_analysis,
+        "segmented_image": image_to_base64(segmented_image),
+        "metrics": {
+            "texture_contrast": round(texture.contrast, 2),
+            "texture_homogeneity": round(texture.homogeneity, 4),
+            "leaf_area_coverage": f"{round((leaf_pixels / (IMAGE_SIZE * IMAGE_SIZE)) * 100, 1)}%",
+        },
+    }
